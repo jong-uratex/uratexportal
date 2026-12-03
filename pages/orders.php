@@ -10,7 +10,7 @@
  *  5. Filter orders by status
  *  6. Admin and Customer Service access
  *  7. Syncs Accepts Email / SMS Marketing from customer data
- *  8. Export with Email / Export with SMS (custom columns)
+ *  8. Export customer data (email & phone masked when marketing consent is no)
  *  9. Syncs & displays Order Details (product names + qty)
  */
 require_once __DIR__ . '/../config/config.php';
@@ -100,7 +100,7 @@ $exportDateTo = '';
 $exportDateParams = [];
 $exportDateDescription = $exportDateRanges[$selectedExportDateRange] ?? 'All dates';
 
-if (isset($_GET['export']) && in_array($_GET['export'], ['email', 'sms'], true)) {
+if (isset($_GET['export']) && $_GET['export'] === 'customer') {
     if (!is_string($requestedExportDateRange) || !array_key_exists($requestedExportDateRange, $exportDateRanges)) {
         http_response_code(400);
         exit('Invalid export date range.');
@@ -891,13 +891,16 @@ if (isset($_POST['action']) && $_POST['action'] === 'test_connection') {
 }
 
 // -----------------------------------------------------------------------------
-// CSV EXPORT – Email Marketing (accepts_email_marketing = yes)
-// Columns: Email, Order Number, Order Date, Delivery Date, Customer Name,
-//          Item Description, Quantity of Item, Address, Fulfillment Status
+// CSV EXPORT – Customer Data (all orders in range)
+// Email is masked when accepts_email_marketing != yes
+// Phone is masked when accepts_sms_marketing != yes
+// Columns: Email, Contact No, Order Number, Order Date, Delivery Date,
+//          Customer Name, Item Description, Quantity of Item, Address,
+//          Fulfillment Status, Email Mkt, SMS Mkt
 // -----------------------------------------------------------------------------
-if (isset($_GET['export']) && $_GET['export'] === 'email') {
-    $filename = $activeStore . '_orders_email_marketing_' . date('Y-m-d') . '.csv';
-    recordUserLog('Export Orders CSV', 'Email Marketing Export', "Exported email-marketing orders CSV for {$activeStore} store (search: '" . ($search !== '' ? $search : '—') . "', status filter: '" . ($filterStatus !== '' ? $filterStatus : 'all') . "', date range: '{$exportDateDescription}').", 'system', null, 'success');
+if (isset($_GET['export']) && $_GET['export'] === 'customer') {
+    $filename = $activeStore . '_orders_customer_data_' . date('Y-m-d') . '.csv';
+    recordUserLog('Export Orders CSV', 'Customer Data Export', "Exported customer data CSV for {$activeStore} store (search: '" . ($search !== '' ? $search : '—') . "', status filter: '" . ($filterStatus !== '' ? $filterStatus : 'all') . "', date range: '{$exportDateDescription}'). Email/phone masked when marketing consent is no.", 'system', null, 'success');
 
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="' . $filename . '"');
@@ -906,79 +909,6 @@ if (isset($_GET['export']) && $_GET['export'] === 'email') {
 
     fputcsv($output, [
         'EMAIL',
-        'Order Number',
-        'Order Date',
-        'Delivery Date',
-        'Customer Name',
-        'Item Description',
-        'Quantity of Item',
-        'Address',
-        'Fulfillment Status'
-    ]);
-
-    if ($db) {
-        try {
-            $where  = "store_key = :store AND accepts_email_marketing = 'yes'";
-            $params = [':store' => $activeStore];
-
-            if ($search !== '') {
-                $where .= " AND (order_number LIKE :search OR full_name LIKE :search OR email LIKE :search OR phone LIKE :search OR shipping_city LIKE :search OR order_details LIKE :search)";
-                $params[':search'] = "%{$search}%";
-            }
-            if ($filterStatus !== '') {
-                $where .= " AND fulfillment_status = :status";
-                $params[':status'] = $filterStatus;
-            }
-            if ($exportDateParams) {
-                $where .= " AND created_at >= :created_from AND created_at <= :created_to";
-                $params = array_merge($params, $exportDateParams);
-            }
-
-            $stmt = $db->prepare("SELECT * FROM shopify_orders WHERE {$where} ORDER BY created_at DESC");
-            $stmt->execute($params);
-            $allOrders = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-            foreach ($allOrders as $order) {
-                [$itemDescriptions, $itemQuantities] = getOrderItemExportFields(
-                    $order['line_items'] ?? null,
-                    $order['order_details'] ?? null
-                );
-                fputcsv($output, [
-                    $order['email'] ?? '',
-                    $order['order_number'] ?? '',
-                    $order['created_at'] ?? '',
-                    $order['delivery_date'] ?? '',
-                    $order['full_name'] ?? '',
-                    $itemDescriptions,
-                    $itemQuantities,
-                    $order['shipping_address'] ?? '',
-                    $order['fulfillment_status'] ?? ''
-                ]);
-            }
-        } catch (Exception $e) {
-            // silent
-        }
-    }
-
-    fclose($output);
-    exit;
-}
-
-// -----------------------------------------------------------------------------
-// CSV EXPORT – SMS Marketing (accepts_sms_marketing = yes)
-// Columns: Contact No, Order Number, Order Date, Delivery Date, Customer Name,
-//          Item Description, Quantity of Item, Address, Fulfillment Status
-// -----------------------------------------------------------------------------
-if (isset($_GET['export']) && $_GET['export'] === 'sms') {
-    $filename = $activeStore . '_orders_sms_marketing_' . date('Y-m-d') . '.csv';
-    recordUserLog('Export Orders CSV', 'SMS Marketing Export', "Exported sms-marketing orders CSV for {$activeStore} store (search: '" . ($search !== '' ? $search : '—') . "', status filter: '" . ($filterStatus !== '' ? $filterStatus : 'all') . "', date range: '{$exportDateDescription}').", 'system', null, 'success');
-
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Content-Disposition: attachment; filename="' . $filename . '"');
-
-    $output = fopen('php://output', 'w');
-
-    fputcsv($output, [
         'CONTACT NO',
         'Order Number',
         'Order Date',
@@ -987,12 +917,14 @@ if (isset($_GET['export']) && $_GET['export'] === 'sms') {
         'Item Description',
         'Quantity of Item',
         'Address',
-        'Fulfillment Status'
+        'Fulfillment Status',
+        'Email Mkt',
+        'SMS Mkt'
     ]);
 
     if ($db) {
         try {
-            $where  = "store_key = :store AND accepts_sms_marketing = 'yes'";
+            $where  = "store_key = :store";
             $params = [':store' => $activeStore];
 
             if ($search !== '') {
@@ -1017,8 +949,25 @@ if (isset($_GET['export']) && $_GET['export'] === 'sms') {
                     $order['line_items'] ?? null,
                     $order['order_details'] ?? null
                 );
+
+                $emailMkt = strtolower(trim((string)($order['accepts_email_marketing'] ?? 'no')));
+                $smsMkt   = strtolower(trim((string)($order['accepts_sms_marketing'] ?? 'no')));
+                $rawEmail = $order['email'] ?? '';
+                $rawPhone = $order['phone'] ?? '';
+
+                // Hide (mask) email when customer does not accept email marketing
+                $exportEmail = ($emailMkt === 'yes' && $rawEmail !== '')
+                    ? $rawEmail
+                    : maskEmailForDisplay($rawEmail);
+
+                // Hide (mask) phone when customer does not accept SMS marketing
+                $exportPhone = ($smsMkt === 'yes' && $rawPhone !== '')
+                    ? $rawPhone
+                    : maskPhoneForDisplay($rawPhone);
+
                 fputcsv($output, [
-                    $order['phone'] ?? '',
+                    $exportEmail,
+                    $exportPhone,
                     $order['order_number'] ?? '',
                     $order['created_at'] ?? '',
                     $order['delivery_date'] ?? '',
@@ -1026,7 +975,9 @@ if (isset($_GET['export']) && $_GET['export'] === 'sms') {
                     $itemDescriptions,
                     $itemQuantities,
                     $order['shipping_address'] ?? '',
-                    $order['fulfillment_status'] ?? ''
+                    $order['fulfillment_status'] ?? '',
+                    $order['accepts_email_marketing'] ?? 'no',
+                    $order['accepts_sms_marketing'] ?? 'no'
                 ]);
             }
         } catch (Exception $e) {
@@ -1092,7 +1043,7 @@ include __DIR__ . '/../includes/sidebar.php';
             <h2 class="h6 font-weight-bold text-dark mb-1">
               <i class="fas fa-file-download text-primary mr-2"></i>Download Customer Data
             </h2>
-            <p class="small text-muted mb-0">Export customer email addresses or mobile numbers for a selected order date range.</p>
+            <p class="small text-muted mb-0">Export all customer order data for a selected date range. Email and phone are hidden when marketing consent is no.</p>
           </div>
           <button type="button" class="btn btn-primary btn-sm shadow-sm font-weight-bold px-3" data-toggle="modal" data-target="#customerDataDownloadModal" style="background-color: #003399; border-color: #002266;">
             <i class="fas fa-download mr-1"></i> Download Customer Data
@@ -1698,6 +1649,7 @@ include __DIR__ . '/../includes/sidebar.php';
         </button>
       </div>
       <div class="modal-body p-4">
+        <input type="hidden" name="export" value="customer">
         <div class="form-group">
           <label for="exportDateRange" class="font-weight-bold">Order date range</label>
           <select name="date_range" id="exportDateRange" class="form-control" required>
@@ -1718,17 +1670,9 @@ include __DIR__ . '/../includes/sidebar.php';
             <input type="date" name="date_to" id="exportDateTo" class="form-control" value="<?php echo htmlspecialchars($exportDateToInput); ?>">
           </div>
         </div>
-        <fieldset class="mb-0">
-          <legend class="col-form-label pt-0 font-weight-bold">Customer data to download</legend>
-          <div class="custom-control custom-radio mb-2">
-            <input type="radio" id="exportEmail" name="export" value="email" class="custom-control-input" checked>
-            <label class="custom-control-label" for="exportEmail"><i class="fas fa-envelope text-success mr-1"></i>Email addresses</label>
-          </div>
-          <div class="custom-control custom-radio">
-            <input type="radio" id="exportSms" name="export" value="sms" class="custom-control-input">
-            <label class="custom-control-label" for="exportSms"><i class="fas fa-sms text-primary mr-1"></i>Mobile numbers for SMS</label>
-          </div>
-        </fieldset>
+        <p class="small text-muted mb-0">
+          Downloads all matching orders. Email is hidden when the customer does not accept email marketing; phone is hidden when they do not accept SMS marketing.
+        </p>
       </div>
       <div class="modal-footer bg-light">
         <button type="button" class="btn btn-outline-secondary btn-sm" data-dismiss="modal">Cancel</button>
