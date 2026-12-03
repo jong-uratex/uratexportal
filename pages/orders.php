@@ -902,10 +902,20 @@ if (isset($_GET['export']) && $_GET['export'] === 'customer') {
     $filename = $activeStore . '_orders_customer_data_' . date('Y-m-d') . '.csv';
     recordUserLog('Export Orders CSV', 'Customer Data Export', "Exported customer data CSV for {$activeStore} store (search: '" . ($search !== '' ? $search : '—') . "', status filter: '" . ($filterStatus !== '' ? $filterStatus : 'all') . "', date range: '{$exportDateDescription}'). Email/phone masked when marketing consent is no.", 'system', null, 'success');
 
+    // Clear any buffered output so the CSV is clean
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="' . $filename . '"');
+    header('Pragma: no-cache');
+    header('Expires: 0');
 
     $output = fopen('php://output', 'w');
+
+    // UTF-8 BOM so Excel opens accents correctly
+    fwrite($output, "\xEF\xBB\xBF");
 
     fputcsv($output, [
         'EMAIL',
@@ -922,66 +932,116 @@ if (isset($_GET['export']) && $_GET['export'] === 'customer') {
         'SMS Mkt'
     ]);
 
-    if ($db) {
-        try {
-            $where  = "store_key = :store";
-            $params = [':store' => $activeStore];
+    if (!$db) {
+        fputcsv($output, ['ERROR: Database connection unavailable', '', '', '', '', '', '', '', '', '', '', '']);
+        fclose($output);
+        exit;
+    }
 
-            if ($search !== '') {
-                $where .= " AND (order_number LIKE :search OR full_name LIKE :search OR email LIKE :search OR phone LIKE :search OR shipping_city LIKE :search OR order_details LIKE :search)";
-                $params[':search'] = "%{$search}%";
-            }
-            if ($filterStatus !== '') {
-                $where .= " AND fulfillment_status = :status";
-                $params[':status'] = $filterStatus;
-            }
-            if ($exportDateParams) {
-                $where .= " AND created_at >= :created_from AND created_at <= :created_to";
-                $params = array_merge($params, $exportDateParams);
-            }
+    try {
+        $where  = "store_key = :store";
+        $params = [':store' => $activeStore];
 
-            $stmt = $db->prepare("SELECT * FROM shopify_orders WHERE {$where} ORDER BY created_at DESC");
-            $stmt->execute($params);
-            $allOrders = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if ($search !== '') {
+            // Use unique named params (PDO can fail when the same name is reused)
+            $where .= " AND (
+                order_number LIKE :search1 OR full_name LIKE :search2 OR email LIKE :search3
+                OR phone LIKE :search4 OR shipping_city LIKE :search5 OR order_details LIKE :search6
+            )";
+            $searchTerm = "%{$search}%";
+            $params[':search1'] = $searchTerm;
+            $params[':search2'] = $searchTerm;
+            $params[':search3'] = $searchTerm;
+            $params[':search4'] = $searchTerm;
+            $params[':search5'] = $searchTerm;
+            $params[':search6'] = $searchTerm;
+        }
+        if ($filterStatus !== '') {
+            $where .= " AND fulfillment_status = :status";
+            $params[':status'] = $filterStatus;
+        }
+        if (!empty($exportDateParams)) {
+            $where .= " AND created_at >= :created_from AND created_at <= :created_to";
+            $params[':created_from'] = $exportDateParams[':created_from'];
+            $params[':created_to']   = $exportDateParams[':created_to'];
+        }
 
-            foreach ($allOrders as $order) {
-                [$itemDescriptions, $itemQuantities] = getOrderItemExportFields(
-                    $order['line_items'] ?? null,
-                    $order['order_details'] ?? null
-                );
+        $stmt = $db->prepare("SELECT * FROM shopify_orders WHERE {$where} ORDER BY created_at DESC");
+        $stmt->execute($params);
 
-                $emailMkt = strtolower(trim((string)($order['accepts_email_marketing'] ?? 'no')));
-                $smsMkt   = strtolower(trim((string)($order['accepts_sms_marketing'] ?? 'no')));
-                $rawEmail = $order['email'] ?? '';
-                $rawPhone = $order['phone'] ?? '';
+        $rowCount = 0;
+        while ($order = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            [$itemDescriptions, $itemQuantities] = getOrderItemExportFields(
+                $order['line_items'] ?? null,
+                $order['order_details'] ?? null
+            );
 
-                // Hide (mask) email when customer does not accept email marketing
-                $exportEmail = ($emailMkt === 'yes' && $rawEmail !== '')
-                    ? $rawEmail
-                    : maskEmailForDisplay($rawEmail);
+            $emailMkt = strtolower(trim((string)($order['accepts_email_marketing'] ?? 'no')));
+            $smsMkt   = strtolower(trim((string)($order['accepts_sms_marketing'] ?? 'no')));
+            $rawEmail = $order['email'] ?? '';
+            $rawPhone = $order['phone'] ?? '';
 
-                // Hide (mask) phone when customer does not accept SMS marketing
-                $exportPhone = ($smsMkt === 'yes' && $rawPhone !== '')
-                    ? $rawPhone
-                    : maskPhoneForDisplay($rawPhone);
+            // Hide (mask) email when customer does not accept email marketing
+            $exportEmail = ($emailMkt === 'yes' && $rawEmail !== '')
+                ? $rawEmail
+                : maskEmailForDisplay($rawEmail);
 
-                fputcsv($output, [
-                    $exportEmail,
-                    $exportPhone,
-                    $order['order_number'] ?? '',
-                    $order['created_at'] ?? '',
-                    $order['delivery_date'] ?? '',
-                    $order['full_name'] ?? '',
-                    $itemDescriptions,
-                    $itemQuantities,
-                    $order['shipping_address'] ?? '',
-                    $order['fulfillment_status'] ?? '',
-                    $order['accepts_email_marketing'] ?? 'no',
-                    $order['accepts_sms_marketing'] ?? 'no'
-                ]);
-            }
-        } catch (Exception $e) {
-            // silent
+            // Hide (mask) phone when customer does not accept SMS marketing
+            $exportPhone = ($smsMkt === 'yes' && $rawPhone !== '')
+                ? $rawPhone
+                : maskPhoneForDisplay($rawPhone);
+
+            fputcsv($output, [
+                $exportEmail,
+                $exportPhone,
+                $order['order_number'] ?? '',
+                $order['created_at'] ?? '',
+                $order['delivery_date'] ?? '',
+                $order['full_name'] ?? '',
+                $itemDescriptions,
+                $itemQuantities,
+                $order['shipping_address'] ?? '',
+                $order['fulfillment_status'] ?? '',
+                $order['accepts_email_marketing'] ?? 'no',
+                $order['accepts_sms_marketing'] ?? 'no'
+            ]);
+            $rowCount++;
+        }
+
+        // If nothing matched, leave a clear note so the sheet is not "blank mystery"
+        if ($rowCount === 0) {
+            fputcsv($output, [
+                'NO ROWS',
+                'No orders matched the current filters.',
+                'store=' . $activeStore,
+                'search=' . ($search !== '' ? $search : '(none)'),
+                'status=' . ($filterStatus !== '' ? $filterStatus : '(all)'),
+                'date_range=' . $exportDateDescription,
+                '',
+                '',
+                '',
+                '',
+                '',
+                ''
+            ]);
+        }
+    } catch (Exception $e) {
+        fputcsv($output, [
+            'ERROR',
+            $e->getMessage(),
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            ''
+        ]);
+        if (function_exists('recordUserLog')) {
+            recordUserLog('Export Orders CSV Failed', 'Customer Data Export', $e->getMessage(), 'system', null, 'error');
         }
     }
 
